@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+APP_NAME = "claudex"
+DEFAULT_PROFILE = "owned"
+DEFAULT_SWITCH_HOME = "~/.claude-switch"
+DEFAULT_PORT = 3080
+START_TIMEOUT_SECONDS = 15.0
+DIRECT_PROFILE = "direct"
+ADAPTER_ENV_KEYS = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+)
+
+
+class CliError(RuntimeError):
+    pass
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def expand_path(raw: str) -> Path:
+    return Path(raw).expanduser().resolve()
+
+
+HOME = Path.home()
+SWITCH_HOME = expand_path(os.environ.get("CLAUDE_SWITCH_HOME", DEFAULT_SWITCH_HOME)) / "claudecode"
+PROFILES_DIR = SWITCH_HOME / "profiles"
+LOG_DIR = SWITCH_HOME / "logs"
+STATE_FILE = SWITCH_HOME / "state.json"
+DIRECT_ENV_SNAPSHOT_FILE = SWITCH_HOME / "direct-env-snapshot.json"
+
+CLAUDE_HOME = HOME / ".claude"
+CLAUDE_HISTORY_FILE = CLAUDE_HOME / "history.jsonl"
+CLAUDE_SETTINGS_FILE = CLAUDE_HOME / "settings.json"
+CLAUDE_SESSIONS_DIR = CLAUDE_HOME / "sessions"
+
+ADAPTER_HOME = HOME / ".claude-adapter"
+ADAPTER_CONFIG_FILE = ADAPTER_HOME / "config.json"
+
+
+def ensure_dirs() -> None:
+    PROFILES_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    ADAPTER_HOME.mkdir(parents=True, exist_ok=True)
+    CLAUDE_HOME.mkdir(parents=True, exist_ok=True)
+
+
+def load_json(path: Path) -> object | None:
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CliError(f"Failed to parse JSON: {path}") from exc
+
+
+def write_json_atomic(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, ensure_ascii=True)
+            handle.write("\n")
+        os.chmod(temp_path, 0o600)
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+
+def get_profile_path(name: str) -> Path:
+    safe_name = name.strip().lower()
+    if not safe_name:
+        raise CliError("Profile name cannot be empty.")
+    return PROFILES_DIR / f"{safe_name}.json"
+
+
+def adapter_binary() -> str:
+    binary = shutil_which("claude-adapter")
+    if not binary:
+        raise CliError("`claude-adapter` was not found in PATH.")
+    return binary
+
+
+def claude_binary() -> str:
+    binary = shutil_which("claude")
+    if not binary:
+        raise CliError("`claude` was not found in PATH.")
+    return binary
+
+
+def shutil_which(binary: str) -> str | None:
+    return subprocess.run(
+        ["bash", "-lc", f"command -v {shell_quote(binary)}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip() or None
+
+
+def shell_quote(value: str) -> str:
+    escaped = value.replace("'", "'\"'\"'")
+    return f"'{escaped}'"
+
+
+def validate_url(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned.startswith(("http://", "https://")):
+        raise CliError("Base URL must start with http:// or https://")
+    return cleaned
+
+
+def validate_non_empty(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise CliError(f"{field_name} cannot be empty.")
+    return cleaned
+
+
+def current_adapter_config() -> dict[str, object] | None:
+    payload = load_json(ADAPTER_CONFIG_FILE)
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+def normalize_profile_payload(
+    *,
+    base_url: str,
+    api_key: str,
+    opus_model: str,
+    sonnet_model: str | None,
+    haiku_model: str | None,
+    tool_format: str | None,
+) -> dict[str, object]:
+    resolved_opus = validate_non_empty(opus_model, "Opus model")
+    resolved_sonnet = validate_non_empty(sonnet_model or resolved_opus, "Sonnet model")
+    resolved_haiku = validate_non_empty(haiku_model or resolved_sonnet, "Haiku model")
+    resolved_tool_format = (tool_format or "xml").strip().lower()
+    if resolved_tool_format not in {"xml", "native"}:
+        raise CliError("tool_format must be `xml` or `native`.")
+    return {
+        "baseUrl": validate_url(base_url),
+        "apiKey": validate_non_empty(api_key, "API key"),
+        "models": {
+            "opus": resolved_opus,
+            "sonnet": resolved_sonnet,
+            "haiku": resolved_haiku,
+        },
+        "toolFormat": resolved_tool_format,
+    }
+
+
+def init_profile(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    source_config = current_adapter_config() or {}
+
+    base_url = args.base_url or str(source_config.get("baseUrl", ""))
+    api_key = args.api_key or str(source_config.get("apiKey", ""))
+    models = source_config.get("models", {}) if isinstance(source_config.get("models"), dict) else {}
+    opus_model = args.opus_model or str(models.get("opus", ""))
+    sonnet_model = args.sonnet_model or (str(models.get("sonnet")) if models.get("sonnet") else None)
+    haiku_model = args.haiku_model or (str(models.get("haiku")) if models.get("haiku") else None)
+    tool_format = args.tool_format or str(source_config.get("toolFormat", "native") or "native")
+
+    payload = normalize_profile_payload(
+        base_url=base_url,
+        api_key=api_key,
+        opus_model=opus_model,
+        sonnet_model=sonnet_model,
+        haiku_model=haiku_model,
+        tool_format=tool_format,
+    )
+    payload["updated_at"] = utc_now_iso()
+
+    profile_path = get_profile_path(args.profile)
+    write_json_atomic(profile_path, payload)
+
+    print(f"profile_saved: {profile_path}")
+    print(f"base_url: {payload['baseUrl']}")
+    print(f"opus_model: {payload['models']['opus']}")
+    print("api_key: saved")
+    return 0
+
+
+def load_profile(name: str) -> dict[str, object]:
+    payload = load_json(get_profile_path(name))
+    if not isinstance(payload, dict):
+        raise CliError(f"Profile not found: {name}")
+    return payload
+
+
+def is_pid_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_proc_cmdline(pid: int) -> str:
+    path = Path("/proc") / str(pid) / "cmdline"
+    try:
+        content = path.read_bytes()
+    except OSError:
+        return ""
+    return content.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+
+
+def stop_managed_process_if_needed() -> None:
+    state = load_json(STATE_FILE)
+    if not isinstance(state, dict):
+        return
+
+    pid = state.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return
+    if not is_pid_running(pid):
+        return
+
+    cmdline = read_proc_cmdline(pid)
+    if "claude-adapter" not in cmdline:
+        return
+
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if not is_pid_running(pid):
+            return
+        time.sleep(0.1)
+
+    os.kill(pid, signal.SIGKILL)
+
+
+def start_adapter(port: int) -> tuple[int, str, str]:
+    ensure_dirs()
+    stop_managed_process_if_needed()
+
+    log_file = LOG_DIR / f"adapter-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}.log"
+    with log_file.open("a", encoding="utf-8") as handle:
+        process = subprocess.Popen(
+            [adapter_binary(), "--port", str(port)],
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            cwd=str(HOME),
+            start_new_session=True,
+        )
+
+    proxy_url = wait_for_adapter_ready(process.pid)
+    settings = read_claude_settings_env()
+    resolved_port = extract_port_from_proxy_url(proxy_url)
+    state = {
+        "updated_at": utc_now_iso(),
+        "pid": process.pid,
+        "port": resolved_port,
+        "proxy_url": proxy_url,
+        "log_file": str(log_file),
+    }
+    if isinstance(settings, dict) and "ANTHROPIC_DEFAULT_OPUS_MODEL" in settings:
+        state["opus_model"] = settings["ANTHROPIC_DEFAULT_OPUS_MODEL"]
+    write_json_atomic(STATE_FILE, state)
+    return process.pid, proxy_url, str(log_file)
+
+
+def wait_for_adapter_ready(pid: int) -> str:
+    deadline = time.time() + START_TIMEOUT_SECONDS
+    last_error = "adapter did not update Claude settings in time"
+    while time.time() < deadline:
+        if not is_pid_running(pid):
+            raise CliError("claude-adapter exited before becoming ready.")
+
+        settings = read_claude_settings_env()
+        proxy_url = settings.get("ANTHROPIC_BASE_URL")
+        if isinstance(proxy_url, str) and proxy_url.startswith("http://localhost:"):
+            port = extract_port_from_proxy_url(proxy_url)
+            if can_connect("127.0.0.1", port):
+                return proxy_url
+            last_error = f"local proxy port {port} is not accepting connections yet"
+
+        time.sleep(0.2)
+
+    raise CliError(last_error)
+
+
+def can_connect(host: str, port: int) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def extract_port_from_proxy_url(url: str) -> int:
+    marker = "http://localhost:"
+    if not url.startswith(marker):
+        raise CliError(f"Unexpected proxy URL: {url}")
+    try:
+        return int(url.removeprefix(marker).split("/", 1)[0])
+    except ValueError as exc:
+        raise CliError(f"Unexpected proxy URL: {url}") from exc
+
+
+def read_claude_settings_env() -> dict[str, str]:
+    payload = read_claude_settings_payload()
+    env = payload.get("env")
+    if not isinstance(env, dict):
+        return {}
+    normalized: dict[str, str] = {}
+    for key, value in env.items():
+        if isinstance(key, str) and isinstance(value, str):
+            normalized[key] = value
+    return normalized
+
+
+def read_claude_settings_payload() -> dict[str, object]:
+    payload = load_json(CLAUDE_SETTINGS_FILE)
+    if not isinstance(payload, dict):
+        return {}
+    return dict(payload)
+
+
+def write_claude_settings_payload(payload: dict[str, object]) -> None:
+    write_json_atomic(CLAUDE_SETTINGS_FILE, payload)
+
+
+def settings_use_local_proxy(settings_env: dict[str, str]) -> bool:
+    proxy_url = settings_env.get("ANTHROPIC_BASE_URL", "")
+    return proxy_url.startswith("http://localhost:")
+
+
+def snapshot_direct_env(settings_payload: dict[str, object]) -> None:
+    env = settings_payload.get("env")
+    normalized_env = env if isinstance(env, dict) else {}
+
+    stored_env: dict[str, str] = {}
+    missing_keys: list[str] = []
+    for key in ADAPTER_ENV_KEYS:
+        value = normalized_env.get(key)
+        if isinstance(value, str):
+            stored_env[key] = value
+        else:
+            missing_keys.append(key)
+
+    payload = {
+        "updated_at": utc_now_iso(),
+        "stored_env": stored_env,
+        "missing_keys": missing_keys,
+    }
+    write_json_atomic(DIRECT_ENV_SNAPSHOT_FILE, payload)
+
+
+def restore_direct_env(settings_payload: dict[str, object]) -> dict[str, object]:
+    payload = dict(settings_payload)
+    env = payload.get("env")
+    current_env = dict(env) if isinstance(env, dict) else {}
+
+    snapshot = load_json(DIRECT_ENV_SNAPSHOT_FILE)
+    stored_env = snapshot.get("stored_env") if isinstance(snapshot, dict) else None
+    if not isinstance(stored_env, dict):
+        stored_env = {}
+
+    for key in ADAPTER_ENV_KEYS:
+        restored_value = stored_env.get(key)
+        if isinstance(restored_value, str):
+            current_env[key] = restored_value
+        else:
+            current_env.pop(key, None)
+
+    if current_env:
+        payload["env"] = current_env
+    else:
+        payload.pop("env", None)
+    return payload
+
+
+def use_profile(args: argparse.Namespace) -> int:
+    ensure_dirs()
+    current_settings = read_claude_settings_payload()
+    current_settings_env = read_claude_settings_env()
+    if not settings_use_local_proxy(current_settings_env):
+        snapshot_direct_env(current_settings)
+
+    profile = load_profile(args.profile)
+    write_json_atomic(ADAPTER_CONFIG_FILE, profile)
+    pid, proxy_url, log_file = start_adapter(args.port)
+
+    state_payload = load_json(STATE_FILE)
+    if not isinstance(state_payload, dict):
+        state_payload = {}
+    state_payload["active_profile"] = args.profile
+    state_payload["adapter_config"] = str(ADAPTER_CONFIG_FILE)
+    write_json_atomic(STATE_FILE, state_payload)
+
+    print(f"active_profile: {args.profile}")
+    print(f"adapter_config: {ADAPTER_CONFIG_FILE}")
+    print(f"proxy_url: {proxy_url}")
+    print(f"pid: {pid}")
+    print(f"log_file: {log_file}")
+    print(f"claude_settings: {CLAUDE_SETTINGS_FILE}")
+    print(f"history_shared: yes ({CLAUDE_HOME})")
+    print("next: run `claude --model claude-opus-4-6` in a new Claude process.")
+    return 0
+
+
+def use_direct() -> int:
+    ensure_dirs()
+    stop_managed_process_if_needed()
+
+    restored_settings = restore_direct_env(read_claude_settings_payload())
+    write_claude_settings_payload(restored_settings)
+
+    state_payload = load_json(STATE_FILE)
+    if not isinstance(state_payload, dict):
+        state_payload = {}
+    state_payload["updated_at"] = utc_now_iso()
+    state_payload["active_profile"] = DIRECT_PROFILE
+    for key in ("pid", "port", "proxy_url", "log_file", "adapter_config"):
+        state_payload.pop(key, None)
+    write_json_atomic(STATE_FILE, state_payload)
+
+    print(f"active_profile: {DIRECT_PROFILE}")
+    print("proxy_url: disabled")
+    print(f"claude_settings: {CLAUDE_SETTINGS_FILE}")
+    print(f"history_shared: yes ({CLAUDE_HOME})")
+    print("next: run your normal `claude` command in a new Claude process.")
+    return 0
+
+
+def stop_adapter() -> int:
+    ensure_dirs()
+    state = load_json(STATE_FILE)
+    pid = state.get("pid") if isinstance(state, dict) else None
+    if not isinstance(pid, int) or pid <= 0 or not is_pid_running(pid):
+        print("adapter: not running")
+        return 0
+
+    cmdline = read_proc_cmdline(pid)
+    if "claude-adapter" not in cmdline:
+        raise CliError(f"Refusing to stop unexpected process: pid={pid}")
+
+    os.kill(pid, signal.SIGTERM)
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if not is_pid_running(pid):
+            print(f"adapter_stopped: pid={pid}")
+            return 0
+        time.sleep(0.1)
+
+    os.kill(pid, signal.SIGKILL)
+    print(f"adapter_killed: pid={pid}")
+    return 0
+
+
+def print_status() -> int:
+    ensure_dirs()
+    state = load_json(STATE_FILE)
+    settings_env = read_claude_settings_env()
+    adapter_cfg = current_adapter_config()
+    profiles = sorted(path.stem for path in PROFILES_DIR.glob("*.json"))
+
+    print(f"app: {APP_NAME}")
+    print(f"claude_binary: {claude_binary()}")
+    print(f"adapter_binary: {adapter_binary()}")
+    print(f"claude_home: {CLAUDE_HOME}")
+    print(f"shared_history: yes")
+    print(f"history_files: history.jsonl={'yes' if CLAUDE_HISTORY_FILE.exists() else 'no'}, sessions={'yes' if CLAUDE_SESSIONS_DIR.exists() else 'no'}")
+    print(f"profiles: {', '.join(profiles) if profiles else 'none'}")
+
+    if isinstance(state, dict):
+        active_profile = state.get("active_profile", "unknown")
+        print(f"active_profile: {active_profile}")
+        pid = state.get("pid")
+        print(f"managed_pid: {pid if isinstance(pid, int) else 'none'}")
+        if isinstance(pid, int):
+            print(f"managed_pid_running: {'yes' if is_pid_running(pid) else 'no'}")
+        else:
+            print("managed_pid_running: no")
+        default_proxy_status = "disabled" if active_profile == DIRECT_PROFILE else "unknown"
+        print(f"proxy_url: {state.get('proxy_url', default_proxy_status)}")
+        print(f"log_file: {state.get('log_file', 'none')}")
+    else:
+        print("active_profile: unknown")
+        print("managed_pid: none")
+        print("managed_pid_running: no")
+        print("proxy_url: unknown")
+        print("log_file: unknown")
+
+    if isinstance(adapter_cfg, dict):
+        base_url = adapter_cfg.get("baseUrl", "unknown")
+        models = adapter_cfg.get("models", {}) if isinstance(adapter_cfg.get("models"), dict) else {}
+        print(f"adapter_base_url: {base_url}")
+        print(f"adapter_opus_model: {models.get('opus', 'unknown')}")
+    else:
+        print("adapter_base_url: missing")
+        print("adapter_opus_model: missing")
+
+    print(f"settings_proxy: {settings_env.get('ANTHROPIC_BASE_URL', 'missing')}")
+    print(f"settings_opus_model: {settings_env.get('ANTHROPIC_DEFAULT_OPUS_MODEL', 'missing')}")
+    if settings_use_local_proxy(settings_env):
+        print("note: new Claude processes will use the adapter settings shown above.")
+    else:
+        print("note: new Claude processes will use your direct Claude settings.")
+    return 0
+
+
+def print_usage() -> int:
+    print(
+        f"""Usage:
+  {APP_NAME} init-owned [--profile owned] [--base-url URL] [--api-key KEY] [--opus-model MODEL] [--sonnet-model MODEL] [--haiku-model MODEL]
+  {APP_NAME} use-owned [--profile owned] [--port 3080]
+  {APP_NAME} direct
+  {APP_NAME} status
+  {APP_NAME} stop
+  {APP_NAME} help"""
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("command", nargs="?", default="help")
+    parser.add_argument("extra", nargs="*")
+    parser.add_argument("--profile", default=DEFAULT_PROFILE)
+    parser.add_argument("--base-url")
+    parser.add_argument("--api-key")
+    parser.add_argument("--opus-model")
+    parser.add_argument("--sonnet-model")
+    parser.add_argument("--haiku-model")
+    parser.add_argument("--tool-format")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    return parser
+
+
+def main(argv: list[str]) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv[1:])
+
+    if args.command in {"help", "-h", "--help"}:
+        return print_usage()
+    if args.command == "init-owned":
+        return init_profile(args)
+    if args.command == "use-owned":
+        return use_profile(args)
+    if args.command == "direct":
+        return use_direct()
+    if args.command == "status":
+        return print_status()
+    if args.command == "stop":
+        return stop_adapter()
+
+    raise CliError(f"Unknown command: {args.command}")
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main(sys.argv))
+    except CliError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
