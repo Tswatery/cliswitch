@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from getpass import getpass
 from pathlib import Path
@@ -229,14 +230,6 @@ def normalize_nonempty_string(value: object) -> str | None:
     return cleaned or None
 
 
-def canonical_model_provider_name(key: str, payload: object) -> str:
-    if isinstance(payload, dict):
-        name = normalize_nonempty_string(payload.get("name"))
-        if name:
-            return name
-    return key.strip()
-
-
 def resolve_model_provider_from_config(path: Path) -> str:
     payload = load_toml(path)
     if not isinstance(payload, dict):
@@ -250,19 +243,19 @@ def resolve_model_provider_from_config(path: Path) -> str:
         if providers_dict is not None:
             direct = providers_dict.get(explicit)
             if direct is not None:
-                return canonical_model_provider_name(explicit, direct)
-            for key, provider_payload in providers_dict.items():
+                return explicit
+            for key in providers_dict.keys():
                 if isinstance(key, str) and key.strip().lower() == explicit.lower():
-                    return canonical_model_provider_name(key, provider_payload)
+                    return key
+            available_keys = [key for key in providers_dict.keys() if isinstance(key, str) and key.strip()]
+            raise CliError(
+                f"`model_provider = \"{explicit}\"` does not match any [model_providers.*] key in {path}. "
+                f"Available keys: {available_keys or ['<none>']}"
+            )
         return explicit
 
     if providers_dict is not None:
-        candidates = [
-            canonical_model_provider_name(key, provider_payload)
-            for key, provider_payload in providers_dict.items()
-            if isinstance(key, str) and key.strip()
-        ]
-        unique_candidates = list(dict.fromkeys(candidates))
+        unique_candidates = [key for key in providers_dict.keys() if isinstance(key, str) and key.strip()]
         if len(unique_candidates) == 1:
             return unique_candidates[0]
 
@@ -279,9 +272,155 @@ def backup_history_db() -> Path:
     return HISTORY_PROVIDER_BACKUP_FILE
 
 
+@dataclass
+class VscodeHistoryThread:
+    thread_id: str
+    rollout_path: Path
+    model_provider: str
+    first_user_message: str
+    title: str
+
+
+@dataclass
+class HistoryProviderSyncResult:
+    target_provider: str
+    total_vscode_threads: int
+    db_rows_to_update: int
+    rollout_files_to_update: int
+    first_user_messages_to_update: int
+    before_providers: list[str]
+    after_providers: list[str]
+    backup_path: Path | None
+
+
+def normalize_line_ending(line: str) -> str:
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    return ""
+
+
+def extract_first_user_message_from_rollout_item(payload: object) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+
+    item_type = payload.get("type")
+    if item_type == "event_msg":
+        event_payload = payload.get("payload")
+        if isinstance(event_payload, dict) and event_payload.get("type") == "user_message":
+            return normalize_nonempty_string(event_payload.get("message"))
+
+    if item_type == "response_item":
+        response_payload = payload.get("payload")
+        if isinstance(response_payload, dict) and response_payload.get("type") == "message":
+            if response_payload.get("role") != "user":
+                return None
+            content = response_payload.get("content")
+            if not isinstance(content, list):
+                return None
+            text_fragments: list[str] = []
+            for entry in content:
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("type") != "input_text":
+                    continue
+                fragment = normalize_nonempty_string(entry.get("text"))
+                if fragment is not None:
+                    text_fragments.append(fragment)
+            if text_fragments:
+                return "\n".join(text_fragments).strip()
+
+    return None
+
+
+def iter_vscode_history_threads(connection: sqlite3.Connection) -> list[VscodeHistoryThread]:
+    rows = connection.execute(
+        """
+        select
+            id,
+            rollout_path,
+            model_provider,
+            first_user_message,
+            title
+        from threads
+        where source = 'vscode'
+        order by updated_at desc, id desc
+        """
+    ).fetchall()
+    result: list[VscodeHistoryThread] = []
+    for row in rows:
+        rollout_path = Path(str(row[1])).expanduser()
+        result.append(
+            VscodeHistoryThread(
+                thread_id=str(row[0]),
+                rollout_path=rollout_path,
+                model_provider=str(row[2] or ""),
+                first_user_message=str(row[3] or ""),
+                title=str(row[4] or ""),
+            )
+        )
+    return result
+
+
+def sync_rollout_provider_and_extract_first_user_message(
+    rollout_path: Path,
+    *,
+    target_provider: str,
+    dry_run: bool,
+) -> tuple[bool, str | None]:
+    if not rollout_path.exists():
+        return False, None
+
+    try:
+        lines = rollout_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    except OSError as exc:
+        raise CliError(f"Failed to read rollout file: {rollout_path}") from exc
+
+    changed = False
+    first_user_message: str | None = None
+    saw_vscode_session_meta = False
+
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+
+        if first_user_message is None:
+            first_user_message = extract_first_user_message_from_rollout_item(payload)
+
+        if payload.get("type") != "session_meta":
+            if saw_vscode_session_meta and first_user_message is not None:
+                break
+            continue
+        meta = payload.get("payload")
+        if not isinstance(meta, dict):
+            continue
+        source = normalize_nonempty_string(meta.get("source"))
+        if source != "vscode":
+            break
+        saw_vscode_session_meta = True
+        existing_provider = normalize_nonempty_string(meta.get("model_provider"))
+        if existing_provider != target_provider:
+            payload["payload"]["model_provider"] = target_provider
+            changed = True
+            if not dry_run:
+                line_ending = normalize_line_ending(line)
+                lines[index] = json.dumps(payload, ensure_ascii=False) + line_ending
+
+    if changed and not dry_run:
+        write_text_atomic(rollout_path, "".join(lines))
+
+    return changed, first_user_message
+
+
 def sync_vscode_history_provider(
     target_provider: str, *, dry_run: bool = False
-) -> tuple[int, int, list[str], list[str], Path | None]:
+) -> HistoryProviderSyncResult:
     normalized_target = normalize_nonempty_string(target_provider)
     if normalized_target is None:
         raise CliError("Target model provider is empty.")
@@ -290,28 +429,66 @@ def sync_vscode_history_provider(
 
     connection = sqlite3.connect(str(STATE_DB_FILE))
     try:
+        connection.row_factory = sqlite3.Row
         total_vscode_threads = connection.execute(
             "select count(*) from threads where source = 'vscode'"
         ).fetchone()[0]
         before_rows = connection.execute(
             "select distinct model_provider from threads where source = 'vscode' order by model_provider"
         ).fetchall()
-        rows_to_update = connection.execute(
-            "select count(*) from threads where source = 'vscode' and model_provider <> ?",
-            (normalized_target,),
-        ).fetchone()[0]
         before_providers = [row[0] for row in before_rows if isinstance(row[0], str)]
+        threads = iter_vscode_history_threads(connection)
+
+        db_rows_to_update = 0
+        rollout_files_to_update = 0
+        first_user_messages_to_update = 0
+        row_updates: list[tuple[str, str | None, str | None]] = []
+
+        for thread in threads:
+            rollout_changed, first_user_message = sync_rollout_provider_and_extract_first_user_message(
+                thread.rollout_path,
+                target_provider=normalized_target,
+                dry_run=dry_run,
+            )
+            if rollout_changed:
+                rollout_files_to_update += 1
+
+            next_first_user_message = normalize_nonempty_string(thread.first_user_message)
+            if next_first_user_message is None:
+                next_first_user_message = first_user_message
+                if next_first_user_message is not None:
+                    first_user_messages_to_update += 1
+
+            next_title = normalize_nonempty_string(thread.title)
+            if next_title is None:
+                next_title = next_first_user_message
+
+            provider_needs_update = thread.model_provider != normalized_target
+            message_needs_update = next_first_user_message != normalize_nonempty_string(thread.first_user_message)
+            title_needs_update = next_title != normalize_nonempty_string(thread.title)
+
+            if provider_needs_update or message_needs_update or title_needs_update:
+                db_rows_to_update += 1
+                row_updates.append((thread.thread_id, next_first_user_message, next_title))
 
         backup_path: Path | None = None
-        if not dry_run and rows_to_update > 0:
+        if not dry_run and db_rows_to_update > 0:
             backup_path = backup_history_db()
-            connection.execute(
-                "update threads set model_provider = ? where source = 'vscode' and model_provider <> ?",
-                (normalized_target, normalized_target),
-            )
+            for thread_id, first_user_message, title in row_updates:
+                connection.execute(
+                    """
+                    update threads
+                    set
+                        model_provider = ?,
+                        first_user_message = coalesce(?, first_user_message),
+                        title = coalesce(?, title)
+                    where id = ?
+                    """,
+                    (normalized_target, first_user_message, title, thread_id),
+                )
             connection.commit()
 
-        if dry_run and rows_to_update > 0:
+        if dry_run and db_rows_to_update > 0:
             after_providers = [normalized_target]
         elif dry_run:
             after_providers = before_providers
@@ -323,24 +500,23 @@ def sync_vscode_history_provider(
     finally:
         connection.close()
 
-    return rows_to_update, total_vscode_threads, before_providers, after_providers, backup_path
+    return HistoryProviderSyncResult(
+        target_provider=normalized_target,
+        total_vscode_threads=total_vscode_threads,
+        db_rows_to_update=db_rows_to_update,
+        rollout_files_to_update=rollout_files_to_update,
+        first_user_messages_to_update=first_user_messages_to_update,
+        before_providers=before_providers,
+        after_providers=after_providers,
+        backup_path=backup_path,
+    )
 
 
 def sync_history_provider_from_active_config(
     dry_run: bool = False,
-) -> tuple[str, int, int, list[str], list[str], Path | None]:
+) -> HistoryProviderSyncResult:
     target_provider = resolve_model_provider_from_config(ACTIVE_CONFIG_FILE)
-    rows_to_update, total_vscode_threads, before_providers, after_providers, backup_path = (
-        sync_vscode_history_provider(target_provider, dry_run=dry_run)
-    )
-    return (
-        target_provider,
-        rows_to_update,
-        total_vscode_threads,
-        before_providers,
-        after_providers,
-        backup_path,
-    )
+    return sync_vscode_history_provider(target_provider, dry_run=dry_run)
 
 
 def detect_auth_kind(payload: object | None) -> str:
@@ -767,45 +943,29 @@ def save_api_key_interactive() -> int:
 
 
 def print_history_provider_sync_result(
-    target_provider: str,
-    rows_to_update: int,
-    total_vscode_threads: int,
-    before_providers: list[str],
-    after_providers: list[str],
-    backup_path: Path | None,
+    result: HistoryProviderSyncResult,
     *,
     dry_run: bool,
 ) -> None:
     mode_label = "preview" if dry_run else "sync"
-    print(f"history_provider_{mode_label}: target={target_provider}")
-    print(f"history_provider_{mode_label}: vscode_threads={total_vscode_threads}")
+    print(f"history_provider_{mode_label}: target={result.target_provider}")
+    print(f"history_provider_{mode_label}: vscode_threads={result.total_vscode_threads}")
     print(
-        f"history_provider_{mode_label}: rows_to_update={rows_to_update} "
-        f"before={before_providers or ['<none>']} after={after_providers or ['<none>']}"
+        f"history_provider_{mode_label}: rows_to_update={result.db_rows_to_update} "
+        f"before={result.before_providers or ['<none>']} after={result.after_providers or ['<none>']}"
     )
-    if backup_path is not None:
-        print(f"history_provider_backup: {backup_path}")
+    print(
+        f"history_provider_{mode_label}: rollout_files_to_update={result.rollout_files_to_update} "
+        f"first_user_messages_to_update={result.first_user_messages_to_update}"
+    )
+    if result.backup_path is not None:
+        print(f"history_provider_backup: {result.backup_path}")
 
 
 def run_history_provider_sync(dry_run: bool) -> tuple[str, int]:
-    (
-        target_provider,
-        rows_to_update,
-        total_vscode_threads,
-        before_providers,
-        after_providers,
-        backup_path,
-    ) = sync_history_provider_from_active_config(dry_run=dry_run)
-    print_history_provider_sync_result(
-        target_provider,
-        rows_to_update,
-        total_vscode_threads,
-        before_providers,
-        after_providers,
-        backup_path,
-        dry_run=dry_run,
-    )
-    return target_provider, rows_to_update
+    result = sync_history_provider_from_active_config(dry_run=dry_run)
+    print_history_provider_sync_result(result, dry_run=dry_run)
+    return result.target_provider, result.db_rows_to_update
 
 
 def maybe_run_history_provider_sync(dry_run: bool) -> None:
@@ -832,8 +992,7 @@ def launch_api_mode(extra_args: list[str], dry_run: bool) -> int:
             "Warning: API config template was not found. "
             f"Continuing with the current config: {ACTIVE_CONFIG_FILE}"
         )
-    if not dry_run:
-        maybe_run_history_provider_sync(dry_run=False)
+    maybe_run_history_provider_sync(dry_run=dry_run)
     return run_codex(extra_args, dry_run, forced_login_method="api")
 
 
@@ -859,8 +1018,7 @@ def launch_gpt_mode(extra_args: list[str], dry_run: bool) -> int:
             "Warning: GPT config could not be restored automatically. "
             f"Please check {ACTIVE_CONFIG_FILE}"
         )
-    if not dry_run:
-        maybe_run_history_provider_sync(dry_run=False)
+    maybe_run_history_provider_sync(dry_run=dry_run)
     return run_codex(extra_args, dry_run, forced_login_method="chatgpt")
 
 
@@ -974,8 +1132,7 @@ def launch_history_mode(extra_args: list[str], dry_run: bool) -> int:
     ensure_dirs()
     print("History resume mode is ready.")
     print("Auth and config stay unchanged. This command only opens the global resume picker.")
-    if not dry_run:
-        maybe_run_history_provider_sync(dry_run=False)
+    maybe_run_history_provider_sync(dry_run=dry_run)
     return run_codex(extra_args, dry_run)
 
 
