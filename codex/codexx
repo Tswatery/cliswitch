@@ -568,20 +568,33 @@ def detect_config_kind(payload: object | None) -> str:
     if not isinstance(payload, dict):
         return "unknown"
 
+    explicit_provider = normalize_nonempty_string(payload.get("model_provider"))
     providers = payload.get("model_providers")
-    if not isinstance(providers, dict):
-        return "unknown"
+    providers_dict = providers if isinstance(providers, dict) else {}
 
-    codex_provider = providers.get("codex")
-    if not isinstance(codex_provider, dict):
-        return "unknown"
+    provider_entries = [
+        (key, value)
+        for key, value in providers_dict.items()
+        if isinstance(key, str) and key.strip() and isinstance(value, dict)
+    ]
 
-    base_url = codex_provider.get("base_url")
-    if isinstance(base_url, str) and base_url.strip():
+    if any(normalize_nonempty_string(provider.get("base_url")) for _, provider in provider_entries):
         return "api"
 
-    if codex_provider:
+    if explicit_provider is not None and explicit_provider.lower() == "openai":
         return "gpt"
+
+    for key, provider in provider_entries:
+        if explicit_provider is not None and key.strip().lower() != explicit_provider.lower():
+            continue
+        requires_openai_auth = provider.get("requires_openai_auth")
+        if requires_openai_auth is True:
+            return "gpt"
+
+    if len(provider_entries) == 1:
+        _, provider = provider_entries[0]
+        if provider.get("requires_openai_auth") is True:
+            return "gpt"
 
     return "unknown"
 
@@ -626,19 +639,54 @@ def extract_project_sections(content: str) -> str:
     return "".join(result).strip()
 
 
-def strip_codex_provider_overrides(content: str) -> str:
+def is_model_provider_section(section_name: str | None) -> bool:
+    return bool(
+        section_name
+        and (section_name == "model_providers" or section_name.startswith("model_providers."))
+    )
+
+
+def strip_model_provider_sections(content: str) -> str:
     result: list[str] = []
     current_section: str | None = None
     for line in content.splitlines(keepends=True):
-        stripped = line.strip()
         section_name = read_section_name(line)
         if section_name is not None:
             current_section = section_name
-        if current_section == "model_providers.codex":
-            normalized = stripped.split("#", 1)[0].strip()
-            if normalized.startswith("base_url") or normalized.startswith("wire_api"):
-                continue
+        if is_model_provider_section(current_section):
+            continue
         result.append(line)
+    return "".join(result)
+
+
+def replace_top_level_assignment(content: str, key: str, toml_literal: str) -> str:
+    result: list[str] = []
+    current_section: str | None = None
+    wrote_assignment = False
+
+    for line in content.splitlines(keepends=True):
+        section_name = read_section_name(line)
+        if section_name is not None:
+            if current_section is None and not wrote_assignment:
+                result.append(f"{key} = {toml_literal}\n")
+                wrote_assignment = True
+            current_section = section_name
+            result.append(line)
+            continue
+
+        if current_section is None:
+            normalized = line.split("#", 1)[0].strip()
+            if normalized.startswith(f"{key} ") or normalized.startswith(f"{key}="):
+                if not wrote_assignment:
+                    result.append(f"{key} = {toml_literal}\n")
+                    wrote_assignment = True
+                continue
+
+        result.append(line)
+
+    if not wrote_assignment:
+        result.insert(0, f"{key} = {toml_literal}\n")
+
     return "".join(result)
 
 
@@ -654,12 +702,21 @@ def normalize_portable_api_config(content: str) -> str | None:
 
 
 def normalize_portable_gpt_config(content: str) -> str | None:
-    sanitized = strip_project_sections(strip_codex_provider_overrides(content))
+    sanitized = strip_project_sections(content)
     try:
         payload = tomllib.loads(sanitized)
     except tomllib.TOMLDecodeError:
         return None
-    if detect_config_kind(payload) != "gpt":
+    if detect_config_kind(payload) not in {"api", "gpt"}:
+        return None
+
+    sanitized = strip_model_provider_sections(sanitized)
+    sanitized = replace_top_level_assignment(sanitized, "model_provider", '"openai"')
+    try:
+        normalized_payload = tomllib.loads(sanitized)
+    except tomllib.TOMLDecodeError:
+        return None
+    if detect_config_kind(normalized_payload) != "gpt":
         return None
     return sanitized
 

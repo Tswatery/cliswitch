@@ -6,7 +6,7 @@ windows_wsl_setup_acknowledged = true
 approval_policy = "never"
 profile = "auto-max"
 file_opener = "vscode"
-model_provider = "codex"
+model_provider = "openai"
 web_search = "cached"
 suppress_unstable_features_warning = true
 
@@ -42,7 +42,3 @@ sandbox_mode = "workspace-write"
 
 [notice]
 hide_gpt5_1_migration_prompt = true
-
-[model_providers.codex]
-name = "codex"
-requires_openai_auth = true
