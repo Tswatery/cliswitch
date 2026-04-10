@@ -56,6 +56,8 @@ PROJECT_API_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.api"
 PROJECT_GPT_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.gpt"
 LEGACY_API_CONFIG_SNAPSHOT_FILE = CODEX_HOME / "config.toml.api"
 LEGACY_GPT_CONFIG_SNAPSHOT_FILE = LEGACY_CONFIG_DIR / "gpt.toml"
+ANSI_RED = "\033[31m"
+ANSI_RESET = "\033[0m"
 
 
 def ensure_dirs() -> None:
@@ -158,17 +160,60 @@ def iter_threads() -> list[dict[str, object]]:
     return threads
 
 
+def supports_ansi_color() -> bool:
+    term = os.environ.get("TERM", "")
+    return sys.stdout.isatty() and term.lower() != "dumb"
+
+
+def red_text(text: str) -> str:
+    if not supports_ansi_color():
+        return text
+    return f"{ANSI_RED}{text}{ANSI_RESET}"
+
+
+def format_rollout_file_error(path: Path, *, detail: str) -> str:
+    return "\n".join(
+        [
+            "History rollout file has an error.",
+            f"file: {red_text(str(path))}",
+            f"detail: {detail}",
+            "Please fix this file and rerun the requested command.",
+        ]
+    )
+
+
 def load_rollout_events(path: Path) -> list[object]:
     events: list[object] = []
-    with path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                events.append(json.loads(stripped))
-            except json.JSONDecodeError as exc:
-                raise CliError(f"Failed to parse rollout JSONL: {path}") from exc
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    events.append(json.loads(stripped))
+                except json.JSONDecodeError as exc:
+                    raise CliError(
+                        format_rollout_file_error(
+                            path,
+                            detail=(
+                                f"line {line_number} is not valid JSONL "
+                                f"({exc.msg}, column {exc.colno})"
+                            ),
+                        )
+                    ) from exc
+    except UnicodeDecodeError as exc:
+        raise CliError(
+            format_rollout_file_error(
+                path,
+                detail=(
+                    f"invalid UTF-8 near byte {exc.start}-{exc.end} "
+                    f"({exc.reason})"
+                ),
+            )
+        ) from exc
+    except OSError as exc:
+        raise CliError(f"Failed to read rollout file: {path}") from exc
     return events
 
 
@@ -374,6 +419,16 @@ def sync_rollout_provider_and_extract_first_user_message(
 
     try:
         lines = rollout_path.read_text(encoding="utf-8").splitlines(keepends=True)
+    except UnicodeDecodeError as exc:
+        raise CliError(
+            format_rollout_file_error(
+                rollout_path,
+                detail=(
+                    f"invalid UTF-8 near byte {exc.start}-{exc.end} "
+                    f"({exc.reason})"
+                ),
+            )
+        ) from exc
     except OSError as exc:
         raise CliError(f"Failed to read rollout file: {rollout_path}") from exc
 
@@ -387,8 +442,16 @@ def sync_rollout_provider_and_extract_first_user_message(
             continue
         try:
             payload = json.loads(stripped)
-        except json.JSONDecodeError:
-            continue
+        except json.JSONDecodeError as exc:
+            raise CliError(
+                format_rollout_file_error(
+                    rollout_path,
+                    detail=(
+                        f"line {index + 1} is not valid JSONL "
+                        f"({exc.msg}, column {exc.colno})"
+                    ),
+                )
+            ) from exc
 
         if first_user_message is None:
             first_user_message = extract_first_user_message_from_rollout_item(payload)
@@ -1029,7 +1092,8 @@ def maybe_run_history_provider_sync(dry_run: bool) -> None:
     try:
         run_history_provider_sync(dry_run)
     except CliError as exc:
-        print(f"Warning: history provider sync skipped: {exc}")
+        print("Warning: history provider sync skipped.")
+        print(exc)
 
 
 def launch_api_mode(extra_args: list[str], dry_run: bool) -> int:
