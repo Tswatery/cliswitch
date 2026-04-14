@@ -66,6 +66,12 @@ Use the installer:
 bash "/path/to/cliswitch/codex/install.sh"
 ```
 
+If you run `codexx` on Python 3.10 or earlier, install `tomli` first:
+
+```bash
+python3 -m pip install tomli
+```
+
 Preview what it will change:
 
 ```bash

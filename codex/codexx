@@ -9,7 +9,15 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-import tomllib
+try:
+    import tomllib
+except ImportError:
+    try:
+        import tomli as tomllib
+    except ImportError as exc:
+        raise SystemExit(
+            "codexx requires Python 3.11+ or the 'tomli' package on Python 3.10 and earlier."
+        ) from exc
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from getpass import getpass
