@@ -60,6 +60,9 @@ API_SNAPSHOT_FILE = AUTH_DIR / "api.json"
 ACTIVE_CONFIG_FILE = CODEX_HOME / "config.toml"
 STATE_DB_FILE = CODEX_HOME / "state_5.sqlite"
 HISTORY_PROVIDER_BACKUP_FILE = CODEX_HOME / "state_5.sqlite.bak-provider-sync-latest"
+HISTORY_TIME_BACKUP_FILE = CODEX_HOME / "state_5.sqlite.bak-time-repair-latest"
+HISTORY_PROVIDER_ORIGIN_FILE = SWITCH_HOME / "history-provider-origin.json"
+RESUMABLE_HISTORY_SOURCES = ("vscode", "cli", "exec", "appServer")
 PROJECT_API_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.api"
 PROJECT_GPT_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.gpt"
 LEGACY_API_CONFIG_SNAPSHOT_FILE = CODEX_HOME / "config.toml.api"
@@ -104,13 +107,23 @@ def load_text(path: Path) -> str | None:
     return path.read_text(encoding="utf-8")
 
 
-def write_text_atomic(path: Path, content: str) -> None:
+def write_text_atomic(path: Path, content: str, *, preserve_times: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    original_stat = path.stat() if preserve_times and path.exists() else None
     fd, temp_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(content)
-        os.chmod(temp_path, 0o600)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if original_stat is None:
+            os.chmod(temp_path, 0o600)
+        else:
+            os.chmod(temp_path, original_stat.st_mode & 0o777)
+            os.utime(
+                temp_path,
+                ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+            )
         os.replace(temp_path, path)
     finally:
         if os.path.exists(temp_path):
@@ -155,7 +168,7 @@ def iter_threads() -> list[dict[str, object]]:
     connection = sqlite3.connect(str(STATE_DB_FILE))
     connection.row_factory = sqlite3.Row
     try:
-        rows = connection.execute("select * from threads order by updated_at asc, id asc").fetchall()
+        rows = connection.execute("select * from threads order by updated_at desc, id desc").fetchall()
     finally:
         connection.close()
 
@@ -318,31 +331,73 @@ def resolve_model_provider_from_config(path: Path) -> str:
     )
 
 
-def backup_history_db() -> Path:
+def backup_history_db(connection: sqlite3.Connection, destination: Path) -> Path:
     if not STATE_DB_FILE.exists():
         raise CliError(f"History database is missing: {STATE_DB_FILE}")
-    shutil.copy2(STATE_DB_FILE, HISTORY_PROVIDER_BACKUP_FILE)
-    return HISTORY_PROVIDER_BACKUP_FILE
+    for candidate in (
+        destination,
+        Path(f"{destination}-shm"),
+        Path(f"{destination}-wal"),
+    ):
+        candidate.unlink(missing_ok=True)
+    backup_connection = sqlite3.connect(str(destination))
+    try:
+        connection.backup(backup_connection)
+        backup_connection.commit()
+    finally:
+        backup_connection.close()
+    return destination
 
 
 @dataclass
-class VscodeHistoryThread:
+class HistoryThread:
     thread_id: str
     rollout_path: Path
+    source: str
     model_provider: str
-    first_user_message: str
-    title: str
+    created_at: int
+    updated_at: int
+    created_at_ms: int
+    updated_at_ms: int
+
+
+@dataclass
+class RolloutProviderUpdate:
+    thread: HistoryThread
+    line_number: int
+    original_line: str
+    replacement_line: str
+    original_provider: str
 
 
 @dataclass
 class HistoryProviderSyncResult:
     target_provider: str
-    total_vscode_threads: int
+    total_resumable_threads: int
     db_rows_to_update: int
     rollout_files_to_update: int
-    first_user_messages_to_update: int
     before_providers: list[str]
     after_providers: list[str]
+    backup_path: Path | None
+    origin_map_path: Path | None
+
+
+@dataclass
+class HistoryTimestampUpdate:
+    thread: HistoryThread
+    created_at_ms: int
+    updated_at_ms: int
+    original_stat: os.stat_result
+    file_needs_update: bool
+    db_needs_update: bool
+
+
+@dataclass
+class HistoryTimestampRepairResult:
+    total_resumable_threads: int
+    rollout_files_to_update: int
+    db_rows_to_update: int
+    skipped_concurrent: int
     backup_path: Path | None
 
 
@@ -354,142 +409,234 @@ def normalize_line_ending(line: str) -> str:
     return ""
 
 
-def extract_first_user_message_from_rollout_item(payload: object) -> str | None:
-    if not isinstance(payload, dict):
-        return None
-
-    item_type = payload.get("type")
-    if item_type == "event_msg":
-        event_payload = payload.get("payload")
-        if isinstance(event_payload, dict) and event_payload.get("type") == "user_message":
-            return normalize_nonempty_string(event_payload.get("message"))
-
-    if item_type == "response_item":
-        response_payload = payload.get("payload")
-        if isinstance(response_payload, dict) and response_payload.get("type") == "message":
-            if response_payload.get("role") != "user":
-                return None
-            content = response_payload.get("content")
-            if not isinstance(content, list):
-                return None
-            text_fragments: list[str] = []
-            for entry in content:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("type") != "input_text":
-                    continue
-                fragment = normalize_nonempty_string(entry.get("text"))
-                if fragment is not None:
-                    text_fragments.append(fragment)
-            if text_fragments:
-                return "\n".join(text_fragments).strip()
-
-    return None
-
-
-def iter_vscode_history_threads(connection: sqlite3.Connection) -> list[VscodeHistoryThread]:
-    rows = connection.execute(
-        """
-        select
-            id,
-            rollout_path,
-            model_provider,
-            first_user_message,
-            title
-        from threads
-        where source = 'vscode'
-        order by updated_at desc, id desc
-        """
-    ).fetchall()
-    result: list[VscodeHistoryThread] = []
-    for row in rows:
-        rollout_path = Path(str(row[1])).expanduser()
-        result.append(
-            VscodeHistoryThread(
-                thread_id=str(row[0]),
-                rollout_path=rollout_path,
-                model_provider=str(row[2] or ""),
-                first_user_message=str(row[3] or ""),
-                title=str(row[4] or ""),
-            )
-        )
-    return result
-
-
-def sync_rollout_provider_and_extract_first_user_message(
-    rollout_path: Path,
-    *,
-    target_provider: str,
-    dry_run: bool,
-) -> tuple[bool, str | None]:
-    if not rollout_path.exists():
-        return False, None
-
+def parse_rfc3339_ms(value: object, *, path: Path) -> int:
+    timestamp = normalize_nonempty_string(value)
+    if timestamp is None:
+        raise CliError(format_rollout_file_error(path, detail="missing timestamp"))
     try:
-        lines = rollout_path.read_text(encoding="utf-8").splitlines(keepends=True)
+        parsed = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise CliError(
+            format_rollout_file_error(path, detail=f"invalid timestamp: {timestamp}")
+        ) from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def read_rollout_session_meta(
+    thread: HistoryThread,
+) -> tuple[int, str, dict[str, object], int]:
+    path = thread.rollout_path
+    if not path.exists():
+        raise CliError(f"History rollout file is missing: {path}")
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line_number, line in enumerate(handle, start=1):
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    item = json.loads(stripped)
+                except json.JSONDecodeError as exc:
+                    raise CliError(
+                        format_rollout_file_error(
+                            path,
+                            detail=(
+                                f"line {line_number} is not valid JSONL "
+                                f"({exc.msg}, column {exc.colno})"
+                            ),
+                        )
+                    ) from exc
+                if item.get("type") != "session_meta" or not isinstance(item.get("payload"), dict):
+                    raise CliError(
+                        format_rollout_file_error(
+                            path,
+                            detail=f"line {line_number} is not canonical session_meta",
+                        )
+                    )
+                meta = item["payload"]
+                if normalize_nonempty_string(meta.get("id")) != thread.thread_id:
+                    raise CliError(
+                        format_rollout_file_error(
+                            path,
+                            detail=f"session id does not match database thread {thread.thread_id}",
+                        )
+                    )
+                if normalize_nonempty_string(meta.get("source")) != thread.source:
+                    raise CliError(
+                        format_rollout_file_error(
+                            path,
+                            detail=f"session source does not match database source {thread.source}",
+                        )
+                    )
+                created_at_ms = parse_rfc3339_ms(
+                    meta.get("timestamp") or item.get("timestamp"),
+                    path=path,
+                )
+                return line_number, line, item, created_at_ms
     except UnicodeDecodeError as exc:
         raise CliError(
             format_rollout_file_error(
-                rollout_path,
-                detail=(
-                    f"invalid UTF-8 near byte {exc.start}-{exc.end} "
-                    f"({exc.reason})"
-                ),
+                path,
+                detail=f"invalid UTF-8 near byte {exc.start}-{exc.end} ({exc.reason})",
             )
         ) from exc
     except OSError as exc:
-        raise CliError(f"Failed to read rollout file: {rollout_path}") from exc
+        raise CliError(f"Failed to read rollout file: {path}") from exc
+    raise CliError(format_rollout_file_error(path, detail="rollout is empty"))
 
-    changed = False
-    first_user_message: str | None = None
-    saw_vscode_session_meta = False
 
-    for index, line in enumerate(lines):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        try:
-            payload = json.loads(stripped)
-        except json.JSONDecodeError as exc:
+def read_last_rollout_timestamp_ms(path: Path) -> int:
+    try:
+        with path.open("rb") as handle:
+            position = handle.seek(0, os.SEEK_END)
+            remainder = b""
+            while position > 0:
+                chunk_size = min(1024 * 1024, position)
+                position -= chunk_size
+                handle.seek(position)
+                data = handle.read(chunk_size) + remainder
+                lines = data.splitlines()
+                if position > 0:
+                    remainder = lines[0] if lines else data
+                    lines = lines[1:]
+                else:
+                    remainder = b""
+                for raw_line in reversed(lines):
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        item = json.loads(raw_line)
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    timestamp = item.get("timestamp") if isinstance(item, dict) else None
+                    if normalize_nonempty_string(timestamp) is not None:
+                        return parse_rfc3339_ms(timestamp, path=path)
+    except OSError as exc:
+        raise CliError(f"Failed to read rollout file: {path}") from exc
+    raise CliError(format_rollout_file_error(path, detail="no timestamped rollout event found"))
+
+
+def rewrite_rollout_line_atomic(path: Path, line_number: int, replacement_line: str) -> None:
+    original_stat = path.stat()
+    fd, temp_path = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with path.open("r", encoding="utf-8") as source, os.fdopen(
+            fd, "w", encoding="utf-8"
+        ) as target:
+            replaced = False
+            for current_line_number, line in enumerate(source, start=1):
+                if current_line_number == line_number:
+                    target.write(replacement_line)
+                    replaced = True
+                else:
+                    target.write(line)
+            if not replaced:
+                raise CliError(f"History rollout line disappeared during rewrite: {path}")
+            target.flush()
+            os.fsync(target.fileno())
+
+        latest_stat = path.stat()
+        if (
+            latest_stat.st_size != original_stat.st_size
+            or latest_stat.st_mtime_ns != original_stat.st_mtime_ns
+        ):
             raise CliError(
-                format_rollout_file_error(
-                    rollout_path,
-                    detail=(
-                        f"line {index + 1} is not valid JSONL "
-                        f"({exc.msg}, column {exc.colno})"
-                    ),
-                )
-            ) from exc
+                f"History rollout changed while being rewritten; close the active Codex session and retry: {path}"
+            )
+        os.chmod(temp_path, original_stat.st_mode & 0o777)
+        os.utime(
+            temp_path,
+            ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+        )
+        os.replace(temp_path, path)
+    finally:
+        if os.path.exists(temp_path):
+            os.unlink(temp_path)
 
-        if first_user_message is None:
-            first_user_message = extract_first_user_message_from_rollout_item(payload)
 
-        if payload.get("type") != "session_meta":
-            if saw_vscode_session_meta and first_user_message is not None:
-                break
+def iter_resumable_history_threads(connection: sqlite3.Connection) -> list[HistoryThread]:
+    placeholders = ",".join("?" for _ in RESUMABLE_HISTORY_SOURCES)
+    rows = connection.execute(
+        f"""
+        select
+            id,
+            rollout_path,
+            source,
+            model_provider,
+            created_at,
+            updated_at,
+            coalesce(created_at_ms, created_at * 1000),
+            coalesce(updated_at_ms, updated_at * 1000)
+        from threads
+        where source in ({placeholders})
+        order by updated_at desc, id desc
+        """,
+        RESUMABLE_HISTORY_SOURCES,
+    ).fetchall()
+    return [
+        HistoryThread(
+            thread_id=str(row[0]),
+            rollout_path=Path(str(row[1])).expanduser(),
+            source=str(row[2]),
+            model_provider=str(row[3] or ""),
+            created_at=int(row[4] or 0),
+            updated_at=int(row[5] or 0),
+            created_at_ms=int(row[6] or 0),
+            updated_at_ms=int(row[7] or 0),
+        )
+        for row in rows
+    ]
+
+
+def make_rollout_provider_update(
+    thread: HistoryThread, target_provider: str
+) -> tuple[RolloutProviderUpdate | None, str]:
+    line_number, original_line, item, _created_at_ms = read_rollout_session_meta(thread)
+    meta = item["payload"]
+    original_provider = normalize_nonempty_string(meta.get("model_provider")) or ""
+    if original_provider == target_provider:
+        return None, original_provider
+    meta["model_provider"] = target_provider
+    replacement_line = json.dumps(item, ensure_ascii=False) + normalize_line_ending(original_line)
+    return (
+        RolloutProviderUpdate(
+            thread=thread,
+            line_number=line_number,
+            original_line=original_line,
+            replacement_line=replacement_line,
+            original_provider=original_provider,
+        ),
+        original_provider,
+    )
+
+
+def save_history_provider_origins(
+    threads: list[HistoryThread], rollout_providers: dict[str, str]
+) -> Path:
+    existing = load_json(HISTORY_PROVIDER_ORIGIN_FILE)
+    if not isinstance(existing, dict):
+        existing = {"version": 1, "threads": {}}
+    entries = existing.get("threads")
+    if not isinstance(entries, dict):
+        entries = {}
+    for thread in threads:
+        if thread.thread_id in entries:
             continue
-        meta = payload.get("payload")
-        if not isinstance(meta, dict):
-            continue
-        source = normalize_nonempty_string(meta.get("source"))
-        if source != "vscode":
-            break
-        saw_vscode_session_meta = True
-        existing_provider = normalize_nonempty_string(meta.get("model_provider"))
-        if existing_provider != target_provider:
-            payload["payload"]["model_provider"] = target_provider
-            changed = True
-            if not dry_run:
-                line_ending = normalize_line_ending(line)
-                lines[index] = json.dumps(payload, ensure_ascii=False) + line_ending
-
-    if changed and not dry_run:
-        write_text_atomic(rollout_path, "".join(lines))
-
-    return changed, first_user_message
+        entries[thread.thread_id] = {
+            "provider": rollout_providers.get(thread.thread_id) or thread.model_provider,
+            "source": thread.source,
+            "rollout_path": str(thread.rollout_path),
+        }
+    existing["version"] = 1
+    existing["updated_at"] = utc_now_iso()
+    existing["threads"] = entries
+    write_json_atomic(HISTORY_PROVIDER_ORIGIN_FILE, existing)
+    return HISTORY_PROVIDER_ORIGIN_FILE
 
 
-def sync_vscode_history_provider(
+def sync_history_provider(
     target_provider: str, *, dry_run: bool = False
 ) -> HistoryProviderSyncResult:
     normalized_target = normalize_nonempty_string(target_provider)
@@ -498,96 +645,184 @@ def sync_vscode_history_provider(
     if not STATE_DB_FILE.exists():
         raise CliError(f"History database is missing: {STATE_DB_FILE}")
 
-    connection = sqlite3.connect(str(STATE_DB_FILE))
+    connection = sqlite3.connect(str(STATE_DB_FILE), timeout=30)
+    connection.row_factory = sqlite3.Row
+    changed_rollouts: list[RolloutProviderUpdate] = []
     try:
-        connection.row_factory = sqlite3.Row
-        total_vscode_threads = connection.execute(
-            "select count(*) from threads where source = 'vscode'"
-        ).fetchone()[0]
-        before_rows = connection.execute(
-            "select distinct model_provider from threads where source = 'vscode' order by model_provider"
-        ).fetchall()
-        before_providers = [row[0] for row in before_rows if isinstance(row[0], str)]
-        threads = iter_vscode_history_threads(connection)
-
-        db_rows_to_update = 0
-        rollout_files_to_update = 0
-        first_user_messages_to_update = 0
-        row_updates: list[tuple[str, str | None, str | None]] = []
-
+        threads = iter_resumable_history_threads(connection)
+        before_providers = sorted({thread.model_provider for thread in threads if thread.model_provider})
+        rollout_updates: list[RolloutProviderUpdate] = []
+        rollout_providers: dict[str, str] = {}
+        db_thread_ids: list[str] = []
         for thread in threads:
-            rollout_changed, first_user_message = sync_rollout_provider_and_extract_first_user_message(
-                thread.rollout_path,
-                target_provider=normalized_target,
-                dry_run=dry_run,
-            )
-            if rollout_changed:
-                rollout_files_to_update += 1
-
-            next_first_user_message = normalize_nonempty_string(thread.first_user_message)
-            if next_first_user_message is None:
-                next_first_user_message = first_user_message
-                if next_first_user_message is not None:
-                    first_user_messages_to_update += 1
-
-            next_title = normalize_nonempty_string(thread.title)
-            if next_title is None:
-                next_title = next_first_user_message
-
-            provider_needs_update = thread.model_provider != normalized_target
-            message_needs_update = next_first_user_message != normalize_nonempty_string(thread.first_user_message)
-            title_needs_update = next_title != normalize_nonempty_string(thread.title)
-
-            if provider_needs_update or message_needs_update or title_needs_update:
-                db_rows_to_update += 1
-                row_updates.append((thread.thread_id, next_first_user_message, next_title))
+            update, rollout_provider = make_rollout_provider_update(thread, normalized_target)
+            rollout_providers[thread.thread_id] = rollout_provider
+            if update is not None:
+                rollout_updates.append(update)
+            if thread.model_provider != normalized_target:
+                db_thread_ids.append(thread.thread_id)
 
         backup_path: Path | None = None
-        if not dry_run and db_rows_to_update > 0:
-            backup_path = backup_history_db()
-            for thread_id, first_user_message, title in row_updates:
-                connection.execute(
-                    """
-                    update threads
-                    set
-                        model_provider = ?,
-                        first_user_message = coalesce(?, first_user_message),
-                        title = coalesce(?, title)
-                    where id = ?
-                    """,
-                    (normalized_target, first_user_message, title, thread_id),
+        origin_map_path: Path | None = None
+        if not dry_run and (rollout_updates or db_thread_ids):
+            origin_map_path = save_history_provider_origins(threads, rollout_providers)
+            backup_path = backup_history_db(connection, HISTORY_PROVIDER_BACKUP_FILE)
+            try:
+                for update in rollout_updates:
+                    rewrite_rollout_line_atomic(
+                        update.thread.rollout_path,
+                        update.line_number,
+                        update.replacement_line,
+                    )
+                    changed_rollouts.append(update)
+                connection.execute("begin immediate")
+                connection.executemany(
+                    "update threads set model_provider = ? where id = ?",
+                    [(normalized_target, thread_id) for thread_id in db_thread_ids],
                 )
-            connection.commit()
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                for update in reversed(changed_rollouts):
+                    rewrite_rollout_line_atomic(
+                        update.thread.rollout_path,
+                        update.line_number,
+                        update.original_line,
+                    )
+                raise
 
-        if dry_run and db_rows_to_update > 0:
-            after_providers = [normalized_target]
-        elif dry_run:
-            after_providers = before_providers
-        else:
-            after_rows = connection.execute(
-                "select distinct model_provider from threads where source = 'vscode' order by model_provider"
-            ).fetchall()
-            after_providers = [row[0] for row in after_rows if isinstance(row[0], str)]
+        after_providers = (
+            [normalized_target]
+            if dry_run and (rollout_updates or db_thread_ids)
+            else sorted(
+                {
+                    str(row[0])
+                    for row in connection.execute(
+                        f"select distinct model_provider from threads where source in ({','.join('?' for _ in RESUMABLE_HISTORY_SOURCES)})",
+                        RESUMABLE_HISTORY_SOURCES,
+                    ).fetchall()
+                    if row[0]
+                }
+            )
+        )
+        return HistoryProviderSyncResult(
+            target_provider=normalized_target,
+            total_resumable_threads=len(threads),
+            db_rows_to_update=len(db_thread_ids),
+            rollout_files_to_update=len(rollout_updates),
+            before_providers=before_providers,
+            after_providers=after_providers,
+            backup_path=backup_path,
+            origin_map_path=origin_map_path,
+        )
+    except sqlite3.Error as exc:
+        raise CliError(f"Failed to update Codex history database: {exc}") from exc
     finally:
         connection.close()
-
-    return HistoryProviderSyncResult(
-        target_provider=normalized_target,
-        total_vscode_threads=total_vscode_threads,
-        db_rows_to_update=db_rows_to_update,
-        rollout_files_to_update=rollout_files_to_update,
-        first_user_messages_to_update=first_user_messages_to_update,
-        before_providers=before_providers,
-        after_providers=after_providers,
-        backup_path=backup_path,
-    )
 
 
 def sync_history_provider_from_active_config(
     dry_run: bool = False,
 ) -> HistoryProviderSyncResult:
     target_provider = resolve_model_provider_from_config(ACTIVE_CONFIG_FILE)
-    return sync_vscode_history_provider(target_provider, dry_run=dry_run)
+    return sync_history_provider(target_provider, dry_run=dry_run)
+
+
+def repair_history_timestamps(*, dry_run: bool = False) -> HistoryTimestampRepairResult:
+    if not STATE_DB_FILE.exists():
+        raise CliError(f"History database is missing: {STATE_DB_FILE}")
+    connection = sqlite3.connect(str(STATE_DB_FILE), timeout=30)
+    connection.row_factory = sqlite3.Row
+    changed_files: list[HistoryTimestampUpdate] = []
+    try:
+        threads = iter_resumable_history_threads(connection)
+        updates: list[HistoryTimestampUpdate] = []
+        for thread in threads:
+            _line_number, _line, _item, created_at_ms = read_rollout_session_meta(thread)
+            updated_at_ms = read_last_rollout_timestamp_ms(thread.rollout_path)
+            original_stat = thread.rollout_path.stat()
+            file_needs_update = abs(original_stat.st_mtime_ns // 1_000_000 - updated_at_ms) > 1000
+            db_needs_update = any(
+                (
+                    abs(thread.created_at_ms - created_at_ms) > 1000,
+                    abs(thread.updated_at_ms - updated_at_ms) > 1000,
+                )
+            )
+            if file_needs_update or db_needs_update:
+                updates.append(
+                    HistoryTimestampUpdate(
+                        thread=thread,
+                        created_at_ms=created_at_ms,
+                        updated_at_ms=updated_at_ms,
+                        original_stat=original_stat,
+                        file_needs_update=file_needs_update,
+                        db_needs_update=db_needs_update,
+                    )
+                )
+
+        backup_path: Path | None = None
+        skipped_concurrent = 0
+        if not dry_run and updates:
+            backup_path = backup_history_db(connection, HISTORY_TIME_BACKUP_FILE)
+            connection.execute("begin immediate")
+            try:
+                for update in updates:
+                    current_stat = update.thread.rollout_path.stat()
+                    if (
+                        current_stat.st_size != update.original_stat.st_size
+                        or current_stat.st_mtime_ns != update.original_stat.st_mtime_ns
+                    ):
+                        skipped_concurrent += 1
+                        continue
+                    if update.file_needs_update:
+                        os.utime(
+                            update.thread.rollout_path,
+                            ns=(current_stat.st_atime_ns, update.updated_at_ms * 1_000_000),
+                        )
+                        changed_files.append(update)
+                    if update.db_needs_update:
+                        connection.execute(
+                            """
+                            update threads
+                            set
+                                created_at = ?,
+                                updated_at = ?,
+                                created_at_ms = ?,
+                                updated_at_ms = ?
+                            where id = ?
+                            """,
+                            (
+                                update.created_at_ms // 1000,
+                                update.updated_at_ms // 1000,
+                                update.created_at_ms,
+                                update.updated_at_ms,
+                                update.thread.thread_id,
+                            ),
+                        )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                for update in changed_files:
+                    os.utime(
+                        update.thread.rollout_path,
+                        ns=(
+                            update.original_stat.st_atime_ns,
+                            update.original_stat.st_mtime_ns,
+                        ),
+                    )
+                raise
+
+        return HistoryTimestampRepairResult(
+            total_resumable_threads=len(threads),
+            rollout_files_to_update=sum(update.file_needs_update for update in updates),
+            db_rows_to_update=sum(update.db_needs_update for update in updates),
+            skipped_concurrent=skipped_concurrent,
+            backup_path=backup_path,
+        )
+    except sqlite3.Error as exc:
+        raise CliError(f"Failed to repair Codex history timestamps: {exc}") from exc
+    finally:
+        connection.close()
 
 
 def detect_auth_kind(payload: object | None) -> str:
@@ -1004,7 +1239,7 @@ def print_status() -> int:
     print(f"app: {APP_NAME}")
     print(f"codex_binary: {codex_binary()}")
     print(f"codex_home: {CODEX_HOME}")
-    print(f"shared_history: yes")
+    print("shared_history: yes")
     print(f"launch_auth_slot: {ACTIVE_AUTH_FILE} ({active_kind})")
     print(f"fresh_process_login_status: {fresh_login_status}")
     print(f"api_snapshot: {API_SNAPSHOT_FILE} ({snapshot_kind})")
@@ -1077,17 +1312,37 @@ def print_history_provider_sync_result(
 ) -> None:
     mode_label = "preview" if dry_run else "sync"
     print(f"history_provider_{mode_label}: target={result.target_provider}")
-    print(f"history_provider_{mode_label}: vscode_threads={result.total_vscode_threads}")
+    print(
+        f"history_provider_{mode_label}: resumable_threads={result.total_resumable_threads}"
+    )
     print(
         f"history_provider_{mode_label}: rows_to_update={result.db_rows_to_update} "
         f"before={result.before_providers or ['<none>']} after={result.after_providers or ['<none>']}"
     )
     print(
-        f"history_provider_{mode_label}: rollout_files_to_update={result.rollout_files_to_update} "
-        f"first_user_messages_to_update={result.first_user_messages_to_update}"
+        f"history_provider_{mode_label}: rollout_files_to_update={result.rollout_files_to_update}"
     )
     if result.backup_path is not None:
         print(f"history_provider_backup: {result.backup_path}")
+    if result.origin_map_path is not None:
+        print(f"history_provider_origin_map: {result.origin_map_path}")
+
+
+def print_history_timestamp_repair_result(
+    result: HistoryTimestampRepairResult,
+    *,
+    dry_run: bool,
+) -> None:
+    mode_label = "preview" if dry_run else "repair"
+    print(
+        f"history_time_{mode_label}: resumable_threads={result.total_resumable_threads} "
+        f"rollout_files_to_update={result.rollout_files_to_update} "
+        f"db_rows_to_update={result.db_rows_to_update}"
+    )
+    if result.skipped_concurrent:
+        print(f"history_time_{mode_label}: skipped_concurrent={result.skipped_concurrent}")
+    if result.backup_path is not None:
+        print(f"history_time_backup: {result.backup_path}")
 
 
 def run_history_provider_sync(dry_run: bool) -> tuple[str, int]:
@@ -1096,12 +1351,17 @@ def run_history_provider_sync(dry_run: bool) -> tuple[str, int]:
     return result.target_provider, result.db_rows_to_update
 
 
-def maybe_run_history_provider_sync(dry_run: bool) -> None:
-    try:
-        run_history_provider_sync(dry_run)
-    except CliError as exc:
-        print("Warning: history provider sync skipped.")
-        print(exc)
+def run_history_timestamp_repair(dry_run: bool) -> HistoryTimestampRepairResult:
+    result = repair_history_timestamps(dry_run=dry_run)
+    print_history_timestamp_repair_result(result, dry_run=dry_run)
+    return result
+
+
+def sync_history_if_available(dry_run: bool) -> None:
+    if not STATE_DB_FILE.exists():
+        print(f"History sync skipped: database does not exist yet ({STATE_DB_FILE})")
+        return
+    run_history_provider_sync(dry_run)
 
 
 def launch_api_mode(extra_args: list[str], dry_run: bool) -> int:
@@ -1121,7 +1381,7 @@ def launch_api_mode(extra_args: list[str], dry_run: bool) -> int:
             "Warning: API config template was not found. "
             f"Continuing with the current config: {ACTIVE_CONFIG_FILE}"
         )
-    maybe_run_history_provider_sync(dry_run=dry_run)
+    sync_history_if_available(dry_run=dry_run)
     return run_codex(extra_args, dry_run, forced_login_method="api")
 
 
@@ -1147,7 +1407,7 @@ def launch_gpt_mode(extra_args: list[str], dry_run: bool) -> int:
             "Warning: GPT config could not be restored automatically. "
             f"Please check {ACTIVE_CONFIG_FILE}"
         )
-    maybe_run_history_provider_sync(dry_run=dry_run)
+    sync_history_if_available(dry_run=dry_run)
     return run_codex(extra_args, dry_run, forced_login_method="chatgpt")
 
 
@@ -1158,6 +1418,7 @@ def print_usage() -> int:
   {APP_NAME} api [--dry-run] [-- CODEx_ARGS...]
   {APP_NAME} gpt [--dry-run] [-- CODEx_ARGS...]
   {APP_NAME} history [--dry-run] [-- RESUME_ARGS...]
+  {APP_NAME} repair-history [--dry-run]
   {APP_NAME} export-history [--dry-run] [--output PATH]
   {APP_NAME} help
 
@@ -1170,6 +1431,7 @@ Examples:
   {APP_NAME} gpt -- resume --last
   {APP_NAME} history
   {APP_NAME} history -- --last
+  {APP_NAME} repair-history --dry-run
   {APP_NAME} export-history
   {APP_NAME} export-history --output /tmp/codex-history.jsonl
 """
@@ -1227,9 +1489,12 @@ def apply_resume_defaults(args: list[str]) -> list[str]:
     if args[subcommand_index] != "resume":
         return args
     resume_args = args[subcommand_index + 1 :]
-    if "--all" in resume_args:
-        return args
-    return args[: subcommand_index + 1] + ["--all"] + resume_args
+    defaults: list[str] = []
+    if "--all" not in resume_args:
+        defaults.append("--all")
+    if "--include-non-interactive" not in resume_args:
+        defaults.append("--include-non-interactive")
+    return args[: subcommand_index + 1] + defaults + resume_args
 
 
 def normalize_passthrough_args(args: list[str]) -> tuple[bool, list[str]]:
@@ -1254,15 +1519,40 @@ def normalize_history_args(args: list[str]) -> tuple[bool, list[str]]:
         normalized = normalized[1:]
     if "--all" not in normalized:
         normalized = ["--all", *normalized]
+    if "--include-non-interactive" not in normalized:
+        normalized = ["--include-non-interactive", *normalized]
     return dry_run, ["resume", *normalized]
 
 
 def launch_history_mode(extra_args: list[str], dry_run: bool) -> int:
     ensure_dirs()
     print("History resume mode is ready.")
-    print("Auth and config stay unchanged. This command only opens the global resume picker.")
-    maybe_run_history_provider_sync(dry_run=dry_run)
+    print("Auth and config stay unchanged. History provider and timestamps are reconciled first.")
+    sync_history_if_available(dry_run=dry_run)
+    if STATE_DB_FILE.exists():
+        run_history_timestamp_repair(dry_run=dry_run)
     return run_codex(extra_args, dry_run)
+
+
+def parse_repair_history_args(args: list[str]) -> bool:
+    normalized = list(args)
+    dry_run = False
+    if normalized and normalized[0] == "--dry-run":
+        dry_run = True
+        normalized = normalized[1:]
+    if normalized and normalized[0] == "--":
+        normalized = normalized[1:]
+    if normalized:
+        raise CliError(f"Unknown repair-history argument: {normalized[0]}")
+    return dry_run
+
+
+def launch_repair_history_mode(dry_run: bool) -> int:
+    ensure_dirs()
+    sync_history_if_available(dry_run=dry_run)
+    if STATE_DB_FILE.exists():
+        run_history_timestamp_repair(dry_run=dry_run)
+    return 0
 
 
 def parse_export_history_args(args: list[str]) -> tuple[bool, Path]:
@@ -1333,6 +1623,9 @@ def main(argv: list[str]) -> int:
     if command in {"history", "resume-history"}:
         dry_run, extra_args = normalize_history_args(argv[2:])
         return launch_history_mode(extra_args, dry_run)
+    if command in {"repair-history", "history-repair"}:
+        dry_run = parse_repair_history_args(argv[2:])
+        return launch_repair_history_mode(dry_run)
     if command in {"export-history", "history-export"}:
         dry_run, output_path = parse_export_history_args(argv[2:])
         return launch_export_history_mode(output_path, dry_run)
