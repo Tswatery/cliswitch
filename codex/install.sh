@@ -145,6 +145,22 @@ ensure_executables() {
   done
 }
 
+build_rust_history_sync() {
+  local manifest_path
+  manifest_path="$SCRIPT_DIR/history-sync-rs/Cargo.toml"
+  if [[ ! -f "$manifest_path" ]]; then
+    return
+  fi
+  if ! command -v cargo >/dev/null 2>&1; then
+    warn "Cargo is unavailable; chistory will use the sequential Python history migration."
+    return
+  fi
+  printf 'building: Rust parallel history sync helper\n'
+  if ! cargo build --release --manifest-path "$manifest_path"; then
+    warn "Rust helper build failed; chistory will use the sequential Python history migration."
+  fi
+}
+
 remove_existing_block() {
   local source_file
   source_file="$1"
@@ -253,6 +269,8 @@ main() {
     fi
     exit 0
   fi
+
+  build_rust_history_sync
 
   if [[ "$no_rc" -eq 0 ]]; then
     write_rc_file "$shell_name" "$rc_file"

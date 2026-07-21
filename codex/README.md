@@ -95,6 +95,8 @@ bash "/path/to/cliswitch/codex/install.sh" --help
 - `codexx export-history` leaves auth and `config.toml` untouched, then exports every thread plus its full rollout events into one JSONL file under `~/.codex/exports/` by default.
 - `codexx api -- resume ...`, `codexx gpt -- resume ...`, and `codexx history` inject `--all --include-non-interactive` by default.
 - `codexx api`, `codexx gpt`, and `codexx history` reconcile only the persisted `model_provider` for resumable CLI, VS Code, exec, and app-server threads. Historical model and reasoning-effort metadata are left unchanged.
+- When a provider switch requires rollout migration, `chistory` uses the release-built Rust helper with 4 workers by default. Set `CODEX_HISTORY_SYNC_WORKERS` to override it. If the helper is unavailable, migration falls back to Python.
+- If every resumable database row already uses the active provider, `chistory` skips rollout provider scanning entirely.
 - Provider reconciliation updates both `state_5.sqlite` and each rollout's canonical `session_meta`, preserves rollout timestamps, uses SQLite's backup API, and records the first-seen provider in `~/.codex-switch/codex/history-provider-origin.json`.
 - If project templates are missing, `codexx` bootstraps them once from legacy local files or the current active config. The GPT template is normalized into an official `model_provider = "openai"` config for portability.
 - After templates exist, they act as the portable source of truth for later switches across machines.

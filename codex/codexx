@@ -62,6 +62,7 @@ STATE_DB_FILE = CODEX_HOME / "state_5.sqlite"
 HISTORY_PROVIDER_BACKUP_FILE = CODEX_HOME / "state_5.sqlite.bak-provider-sync-latest"
 HISTORY_TIME_BACKUP_FILE = CODEX_HOME / "state_5.sqlite.bak-time-repair-latest"
 HISTORY_PROVIDER_ORIGIN_FILE = SWITCH_HOME / "history-provider-origin.json"
+RUST_HISTORY_SYNC_BINARY = SCRIPT_DIR / "history-sync-rs" / "target" / "release" / "codex-history-sync"
 RESUMABLE_HISTORY_SOURCES = ("vscode", "cli", "exec", "appServer")
 PROJECT_API_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.api"
 PROJECT_GPT_CONFIG_FILE = PROJECT_CONFIG_DIR / "config.toml.gpt"
@@ -636,6 +637,100 @@ def save_history_provider_origins(
     return HISTORY_PROVIDER_ORIGIN_FILE
 
 
+def resolve_rust_history_sync_binary() -> Path | None:
+    override = normalize_nonempty_string(os.environ.get("CODEX_HISTORY_SYNC_BINARY"))
+    candidate = Path(override).expanduser() if override else RUST_HISTORY_SYNC_BINARY
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def run_rust_history_sync(
+    threads: list[HistoryThread], target_provider: str
+) -> tuple[list[RolloutProviderUpdate], dict[str, str]]:
+    binary = resolve_rust_history_sync_binary()
+    if binary is None:
+        raise CliError("Rust history sync helper is unavailable.")
+
+    fd, manifest_name = tempfile.mkstemp(prefix="codex-history-sync-", suffix=".jsonl")
+    manifest_path = Path(manifest_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            for thread in threads:
+                json.dump(
+                    {
+                        "id": thread.thread_id,
+                        "path": str(thread.rollout_path),
+                        "source": thread.source,
+                    },
+                    handle,
+                    ensure_ascii=False,
+                )
+                handle.write("\n")
+
+        workers = normalize_nonempty_string(os.environ.get("CODEX_HISTORY_SYNC_WORKERS")) or "4"
+        result = subprocess.run(
+            [
+                str(binary),
+                "--manifest",
+                str(manifest_path),
+                "--target-provider",
+                target_provider,
+                "--workers",
+                workers,
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+        output_lines = [line for line in result.stdout.splitlines() if line.strip()]
+        report: object | None = None
+        if output_lines:
+            try:
+                report = json.loads(output_lines[-1])
+            except json.JSONDecodeError:
+                report = None
+        if result.returncode != 0 or not isinstance(report, dict) or report.get("ok") is not True:
+            detail = report.get("error") if isinstance(report, dict) else None
+            raise CliError(f"Rust history sync failed: {detail or f'exit code {result.returncode}'}")
+
+        raw_results = report.get("results")
+        if not isinstance(raw_results, list):
+            raise CliError("Rust history sync returned an invalid report.")
+        by_id = {thread.thread_id: thread for thread in threads}
+        updates: list[RolloutProviderUpdate] = []
+        providers: dict[str, str] = {}
+        seen: set[str] = set()
+        for item in raw_results:
+            if not isinstance(item, dict):
+                raise CliError("Rust history sync returned an invalid result entry.")
+            thread_id = normalize_nonempty_string(item.get("id"))
+            if thread_id is None or thread_id not in by_id or thread_id in seen:
+                raise CliError("Rust history sync returned an unknown or duplicate thread id.")
+            seen.add(thread_id)
+            original_provider = normalize_nonempty_string(item.get("original_provider")) or ""
+            providers[thread_id] = original_provider
+            if item.get("changed") is True:
+                line_number = item.get("original_line_number")
+                original_line = item.get("original_line")
+                if not isinstance(line_number, int) or not isinstance(original_line, str):
+                    raise CliError("Rust history sync omitted rollback data.")
+                updates.append(
+                    RolloutProviderUpdate(
+                        thread=by_id[thread_id],
+                        line_number=line_number,
+                        original_line=original_line,
+                        replacement_line="",
+                        original_provider=original_provider,
+                    )
+                )
+        if seen != set(by_id):
+            raise CliError("Rust history sync did not process every candidate thread.")
+        return updates, providers
+    finally:
+        manifest_path.unlink(missing_ok=True)
+
+
 def sync_history_provider(
     target_provider: str, *, dry_run: bool = False
 ) -> HistoryProviderSyncResult:
@@ -651,30 +746,75 @@ def sync_history_provider(
     try:
         threads = iter_resumable_history_threads(connection)
         before_providers = sorted({thread.model_provider for thread in threads if thread.model_provider})
-        rollout_updates: list[RolloutProviderUpdate] = []
-        rollout_providers: dict[str, str] = {}
-        db_thread_ids: list[str] = []
-        for thread in threads:
-            update, rollout_provider = make_rollout_provider_update(thread, normalized_target)
-            rollout_providers[thread.thread_id] = rollout_provider
-            if update is not None:
-                rollout_updates.append(update)
-            if thread.model_provider != normalized_target:
-                db_thread_ids.append(thread.thread_id)
+        candidate_threads = [
+            thread for thread in threads if thread.model_provider != normalized_target
+        ]
+        db_thread_ids = [thread.thread_id for thread in candidate_threads]
+
+        if dry_run:
+            return HistoryProviderSyncResult(
+                target_provider=normalized_target,
+                total_resumable_threads=len(threads),
+                db_rows_to_update=len(db_thread_ids),
+                rollout_files_to_update=len(candidate_threads),
+                before_providers=before_providers,
+                after_providers=[normalized_target] if candidate_threads else before_providers,
+                backup_path=None,
+                origin_map_path=None,
+            )
+
+        if not candidate_threads:
+            return HistoryProviderSyncResult(
+                target_provider=normalized_target,
+                total_resumable_threads=len(threads),
+                db_rows_to_update=0,
+                rollout_files_to_update=0,
+                before_providers=before_providers,
+                after_providers=before_providers,
+                backup_path=None,
+                origin_map_path=None,
+            )
 
         backup_path: Path | None = None
         origin_map_path: Path | None = None
-        if not dry_run and (rollout_updates or db_thread_ids):
-            origin_map_path = save_history_provider_origins(threads, rollout_providers)
+        rollout_updates: list[RolloutProviderUpdate] = []
+        rollout_providers: dict[str, str] = {}
+        if candidate_threads:
             backup_path = backup_history_db(connection, HISTORY_PROVIDER_BACKUP_FILE)
             try:
-                for update in rollout_updates:
-                    rewrite_rollout_line_atomic(
-                        update.thread.rollout_path,
-                        update.line_number,
-                        update.replacement_line,
+                if resolve_rust_history_sync_binary() is not None:
+                    print(
+                        f"history_provider_sync: rust_workers="
+                        f"{normalize_nonempty_string(os.environ.get('CODEX_HISTORY_SYNC_WORKERS')) or '4'} "
+                        f"candidates={len(candidate_threads)}"
                     )
-                    changed_rollouts.append(update)
+                    rollout_updates, rollout_providers = run_rust_history_sync(
+                        candidate_threads, normalized_target
+                    )
+                else:
+                    print(
+                        "history_provider_sync: Rust helper unavailable; "
+                        "falling back to sequential Python migration."
+                    )
+                    for thread in candidate_threads:
+                        update, rollout_provider = make_rollout_provider_update(
+                            thread, normalized_target
+                        )
+                        rollout_providers[thread.thread_id] = rollout_provider
+                        if update is not None:
+                            rollout_updates.append(update)
+                    for update in rollout_updates:
+                        rewrite_rollout_line_atomic(
+                            update.thread.rollout_path,
+                            update.line_number,
+                            update.replacement_line,
+                        )
+                        changed_rollouts.append(update)
+
+                changed_rollouts.extend(
+                    update for update in rollout_updates if update not in changed_rollouts
+                )
+                origin_map_path = save_history_provider_origins(threads, rollout_providers)
                 connection.execute("begin immediate")
                 connection.executemany(
                     "update threads set model_provider = ? where id = ?",
@@ -691,19 +831,15 @@ def sync_history_provider(
                     )
                 raise
 
-        after_providers = (
-            [normalized_target]
-            if dry_run and (rollout_updates or db_thread_ids)
-            else sorted(
-                {
-                    str(row[0])
-                    for row in connection.execute(
-                        f"select distinct model_provider from threads where source in ({','.join('?' for _ in RESUMABLE_HISTORY_SOURCES)})",
-                        RESUMABLE_HISTORY_SOURCES,
-                    ).fetchall()
-                    if row[0]
-                }
-            )
+        after_providers = sorted(
+            {
+                str(row[0])
+                for row in connection.execute(
+                    f"select distinct model_provider from threads where source in ({','.join('?' for _ in RESUMABLE_HISTORY_SOURCES)})",
+                    RESUMABLE_HISTORY_SOURCES,
+                ).fetchall()
+                if row[0]
+            }
         )
         return HistoryProviderSyncResult(
             target_provider=normalized_target,

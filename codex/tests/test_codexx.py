@@ -196,6 +196,18 @@ class CodexxHistoryTest(unittest.TestCase):
         self.assertEqual(row, (expected_created_ms, expected_updated_ms))
         self.assertTrue(codexx.HISTORY_TIME_BACKUP_FILE.exists())
 
+    def test_provider_sync_skips_rollout_when_database_already_matches(self) -> None:
+        path = self.add_thread(
+            thread_id="thread-current", source="cli", provider="provider-b"
+        )
+        path.write_text("not valid jsonl\n", encoding="utf-8")
+
+        result = codexx.sync_history_provider("provider-b")
+
+        self.assertEqual(result.db_rows_to_update, 0)
+        self.assertEqual(result.rollout_files_to_update, 0)
+        self.assertEqual(path.read_text(encoding="utf-8"), "not valid jsonl\n")
+
     def test_history_defaults_show_global_non_interactive_threads(self) -> None:
         dry_run, args = codexx.normalize_history_args([])
         self.assertFalse(dry_run)
